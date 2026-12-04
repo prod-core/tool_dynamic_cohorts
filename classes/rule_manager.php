@@ -134,7 +134,7 @@ class rule_manager {
             'realtime' => $formdata->realtime,
         ];
 
-        $oldcohortid = 0;
+        $oldcohortids = [];
 
         $transaction = $DB->start_delegated_transaction();
 
@@ -151,8 +151,8 @@ class rule_manager {
                 rule_updated::create(['other' => ['ruleid' => $rule->get('id')]])->trigger();
             }
 
-            $cohortstoadd = (empty($oldcohortids)) ? $formdata->cohortid : array_diff($formdata->cohortid, $oldcohortids);
-            $cohortstoremove = (empty($oldcohortids)) ? [] : array_diff($oldcohortids, $formdata->cohortid);
+            $cohortstoadd = empty($oldcohortids) ? $formdata->cohortid : array_diff($formdata->cohortid, $oldcohortids);
+            $cohortstoremove = empty($oldcohortids) ? [] : array_diff($oldcohortids, $formdata->cohortid);
 
             if ($cohortstoremove) {
                 foreach ($cohortstoremove as $cohortid) {
@@ -200,7 +200,7 @@ class rule_manager {
 
         foreach ($formdata->cohortid as $cohortid) {
             if (!array_key_exists($cohortid, cohort_manager::get_cohorts())) {
-                throw new moodle_exception('Invalid rule data. Cohort is invalid: ' . $formdata->cohortid);
+                throw new moodle_exception('Invalid rule data. Cohort is invalid: ' . $cohortid);
             }
         }
 
@@ -354,13 +354,16 @@ class rule_manager {
             return;
         }
 
-        $cohortids = explode(',', $rule->get('cohortid'));
+        $firebulkevents = (bool) get_config('tool_dynamic_cohorts', 'bulkprocessingevents');
 
-        foreach ($cohortids as $cohortid) {
-            if (!$DB->record_exists('cohort', ['id' => $cohortid])) {
+        foreach (explode(',', $rule->get('cohortid')) as $cohortid) {
+            $cohort = $DB->get_record('cohort', ['id' => $cohortid]);
+            if (empty($cohort)) {
                 $rule->mark_broken();
                 return;
             }
+
+            $context = \context::instance_by_id($cohort->contextid);
 
             $users = self::get_matching_users($rule, $userid);
 
@@ -387,6 +390,18 @@ class rule_manager {
                         $records[] = $record;
                     }
                     $DB->insert_records('cohort_members', $records);
+
+                    if ($firebulkevents) {
+                        foreach ($users as $user) {
+                            $event = \core\event\cohort_member_added::create([
+                                'context' => $context,
+                                'objectid' => $cohortid,
+                                'relateduserid' => $user->id,
+                            ]);
+                            $event->add_record_snapshot('cohort', $cohort);
+                            $event->trigger();
+                        }
+                    }
                 }
 
                 foreach (array_chunk($userstodelete, self::BULK_PROCESSING_SIZE) as $users) {
@@ -395,6 +410,18 @@ class rule_manager {
                     $sql = "userid $insql AND cohortid = :cohort";
                     $inparams['cohort'] = $cohortid;
                     $DB->delete_records_select('cohort_members', $sql, $inparams);
+
+                    if ($firebulkevents) {
+                        foreach ($users as $user) {
+                            $event = \core\event\cohort_member_removed::create([
+                                'context' => $context,
+                                'objectid' => $cohortid,
+                                'relateduserid' => $user->userid,
+                            ]);
+                            $event->add_record_snapshot('cohort', $cohort);
+                            $event->trigger();
+                        }
+                    }
                 }
             } else {
                 foreach ($userstoadd as $user) {
